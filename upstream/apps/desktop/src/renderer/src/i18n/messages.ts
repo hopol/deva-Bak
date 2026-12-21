@@ -1375,6 +1375,7 @@ const zhCN: MessageTree = {
     attachSkipped: '以下文件类型不支持或过大，未添加：{names}',
     attachView: '查看 {name}',
     attachFolder: '文件夹',
+    attachMore: '查看全部 {n} 个附件',
     // 应用内看大图（点附件缩略图打开）
     viewer: {
       title: '查看图片',
@@ -1408,6 +1409,12 @@ const zhCN: MessageTree = {
     deleteChatCascade: '会一并删除：{items}。',
     deleteChatMembers: '{n} 位成员（{names}）及其对话',
     deleteChatTasksAlone: '在这个会话中运行的 {n} 个定时任务（{names}）会改为独立运行。',
+    /** 全部清除（清空上下文、对话本身留着）。 */
+    clearContext: '全部清除',
+    clearContextConfirm: '清空后这段对话的全部消息与上下文都会被移除，对话本身保留。无法恢复。',
+    clearContextBusy: '对话进行中，结束或停止后才能清除',
+    clearContextDone: '已清空这段对话的上下文',
+    clearContextFailed: '对话正在进行中，请等它结束后再清除。',
     select: '选择',
     selCancel: '取消',
     multiSelect: '多选',
@@ -2918,6 +2925,7 @@ const en: MessageTree = {
     attachSkipped: 'Skipped unsupported or oversized files: {names}',
     attachView: 'View {name}',
     attachFolder: 'Folder',
+    attachMore: 'View all {n} attachments',
     viewer: {
       title: 'Image viewer',
       prev: 'Previous (←)',
@@ -2949,6 +2957,12 @@ const en: MessageTree = {
     deleteChatCascade: 'Also removes {items}.',
     deleteChatMembers: '{n} members ({names}) and their chats',
     deleteChatTasksAlone: ' {n} scheduled tasks running in this chat ({names}) will run on their own.',
+    clearContext: 'Clear all',
+    clearContextConfirm:
+      'All messages and context in this chat will be removed. The chat itself stays. This cannot be undone.',
+    clearContextBusy: 'This chat is running. Stop it or wait until it finishes to clear it.',
+    clearContextDone: 'Cleared the context of this chat',
+    clearContextFailed: 'This chat is busy right now. Clear it when it finishes.',
     select: 'Select',
     selCancel: 'Cancel',
     multiSelect: 'Select',
