@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
   Circle,
+  Cloud,
   ExternalLink,
   Loader2,
   Plug,
-  Search
+  Search,
+  Star
 } from 'lucide-react'
 import { useI18n } from '../../i18n/i18n'
 import { useModels } from '../../store/models'
@@ -24,6 +26,11 @@ import { Select } from '../../components/Select'
  */
 
 type Adapter = 'anthropic' | 'openai' | 'responses'
+
+/** 把服务商主题色透传给 CSS（--provider-accent）；未配置时不设，CSS 回落默认强调色。 */
+function accentStyle(accent?: string): CSSProperties | undefined {
+  return accent ? ({ '--provider-accent': accent } as CSSProperties) : undefined
+}
 type Phase = 'pick' | 'key' | 'model'
 
 const CUSTOM = 'custom'
@@ -134,9 +141,11 @@ export function ModelSetupCard(): React.JSX.Element {
             p.id !== 'openai-responses' &&
             p.id !== 'opencode-go'
         )
-        .sort((a, b) => rank(a.id) - rank(b.id)),
+        .sort((a, b) => (a.sponsor ? -1 : rank(a.id)) - (b.sponsor ? -1 : rank(b.id))),
     [providers]
   )
+  const sponsorPresets = presets.filter((p) => p.sponsor)
+  const otherPresets = presets.filter((p) => !p.sponsor)
 
   const chosen = pid === CUSTOM ? undefined : providers.find((p) => p.id === pid)
   // 自定义服务：填地址时仍叫「自定义服务」，验证后（选模型步）显示实际命名（主机名）。
@@ -298,9 +307,14 @@ export function ModelSetupCard(): React.JSX.Element {
 
   const step = phase === 'pick' ? 1 : phase === 'key' ? 2 : 3
   const chosenRow = (
-    <div className="setup__chosen">
-      <span className="setup__dot" style={{ background: chosenAccent }} />
+    <div className="setup__chosen" style={accentStyle(chosen?.accent)}>
+      {chosen?.sponsor?.logo ? (
+        <img className="setup__sponsor-logo setup__sponsor-logo--sm" src={chosen.sponsor.logo} alt="" />
+      ) : (
+        <span className="setup__dot" style={{ background: chosenAccent }} />
+      )}
       <span className="setup__chosen-name">{chosenName}</span>
+      {chosen?.sponsor && <span className="setup__sponsor-badge">{chosen.sponsor.badge}</span>}
     </div>
   )
 
@@ -317,8 +331,43 @@ export function ModelSetupCard(): React.JSX.Element {
       {phase === 'pick' && (
         <>
           <div className="setup__hint">{t('chat.setup.intro')}</div>
+          {sponsorPresets.length > 0 && (
+            <>
+              {sponsorPresets.map((sp) => (
+                <button
+                  key={sp.id}
+                  type="button"
+                  className="setup__sponsor"
+                  style={accentStyle(sp.accent)}
+                  onClick={() => choose(sp.id)}
+                >
+                  {sp.sponsor?.logo ? (
+                    <img className="setup__sponsor-logo" src={sp.sponsor.logo} alt="" />
+                  ) : (
+                    <span className="setup__sponsor-logo" style={{ background: sp.accent }}>
+                      <Cloud size={20} aria-hidden="true" />
+                    </span>
+                  )}
+                  <span className="setup__sponsor-body">
+                    <span className="setup__sponsor-top">
+                      <span className="setup__sponsor-name">{sp.name}</span>
+                      <span className="setup__sponsor-badge">
+                        <Star size={10} fill="currentColor" aria-hidden="true" />
+                        {sp.sponsor?.badge}
+                      </span>
+                    </span>
+                    <span className="setup__sponsor-desc">
+                      {sp.sponsor?.description || descOf(sp.id)}
+                    </span>
+                  </span>
+                  <span className="setup__sponsor-go">{t('chat.setup.startSetup')}</span>
+                </button>
+              ))}
+              <div className="setup__subhead">{t('chat.setup.otherProviders')}</div>
+            </>
+          )}
           <div className="setup__grid">
-            {presets.map((p) => (
+            {otherPresets.map((p) => (
               <button key={p.id} type="button" className="setup__tile" onClick={() => choose(p.id)}>
                 <span className="setup__dot" style={{ background: p.accent }} />
                 <span className="setup__tile-body">
@@ -388,10 +437,11 @@ export function ModelSetupCard(): React.JSX.Element {
               </ol>
               {chosen?.docUrl && (
                 <a className="setup__link" href={chosen.docUrl} target="_blank" rel="noreferrer">
-                  {t('chat.setup.openSite')}
+                  {t(chosen.sponsor ? 'chat.setup.openSponsorSite' : 'chat.setup.openSite')}
                   <ExternalLink size={12} />
                 </a>
               )}
+              {chosen?.sponsor && <div className="setup__sponsor-note">{t('chat.setup.sponsorNote')}</div>}
             </>
           )}
           {!isLocal && (

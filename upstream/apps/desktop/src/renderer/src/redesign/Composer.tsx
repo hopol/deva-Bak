@@ -166,14 +166,15 @@ export function restoreToComposer(sessionId: string, text: string, attachments: 
 
 /**
  * 待送达的插入消息（输入框上方，与待办清单、后台任务胶囊同一排）：回合进行中插入、当前步骤还没结束的消息。
- * 「撤回」把文字与附件放回输入框，可以改完再插入；送达后胶囊消失，消息出现在执行步骤里。多条显示条数，送达时合并成一条。
+ * 「立即插入」中断当前思考 / 执行，马上把队里的消息作为下一轮发出；「撤回」把文字与附件放回输入框，可以改完再插入。
+ * 送达后胶囊消失，消息出现在执行步骤里。多条显示条数，送达时合并成一条。
  * 带附件的在文字后加一枚回形针（多个时带数量），附件名挂在悬停上——胶囊文字最多 160px，写文件名会把正文挤没；
  * 只有附件没有文字时，文字位置写附件名（多个写「N 个附件」）。
  */
 function InsertCapsule({ sessionId }: { sessionId: string }): React.JSX.Element | null {
   const { t } = useI18n()
   const { pendingInserts } = useChatState()
-  const { withdrawInserts } = useChatActions()
+  const { withdrawInserts, interruptInserts } = useChatActions()
   const [busy, setBusy] = useState(false)
   const order = useDockOrder(pendingInserts.length > 0, sessionId)
   if (pendingInserts.length === 0) return null
@@ -190,6 +191,10 @@ function InsertCapsule({ sessionId }: { sessionId: string }): React.JSX.Element 
     void withdrawInserts()
       .then((back) => restoreToComposer(sessionId, back.text, back.attachments))
       .finally(() => setBusy(false))
+  }
+  const insertNow = (): void => {
+    setBusy(true)
+    void interruptInserts().finally(() => setBusy(false))
   }
   return (
     <div className="cf-ins" style={{ order }}>
@@ -208,6 +213,15 @@ function InsertCapsule({ sessionId }: { sessionId: string }): React.JSX.Element 
         {pendingInserts.length > 1 && (
           <span className="cf-ins__count">{t('cf.insert.count').replace('{n}', String(pendingInserts.length))}</span>
         )}
+        <button
+          type="button"
+          className="cf-bg__stop cf-ins__now"
+          title={t('cf.insert.nowHint')}
+          disabled={busy}
+          onClick={insertNow}
+        >
+          {t('cf.insert.now')}
+        </button>
         <button type="button" className="cf-bg__stop" disabled={busy} onClick={withdraw}>
           {t('cf.insert.withdraw')}
         </button>
@@ -286,6 +300,7 @@ export const Composer = memo(function Composer({
   mentionables,
   roleId,
   streaming,
+  suggestion,
   focusRoot,
   onMount,
   onSend,
@@ -304,6 +319,8 @@ export const Composer = memo(function Composer({
   /** 技能按哪个角色过滤（缺省 = owner）：成员对话里是成员的设定来源角色。 */
   roleId?: string
   streaming: boolean
+  /** 下一步建议（空串 = 无）：空输入框时以 ghost 提示显示，按 Tab 采纳进输入框（不发送）。 */
+  suggestion: string
   focusRoot: string | null
   onMount: (path: string | null) => void
   onSend: (text: string, attachments?: SendAttachment[]) => Promise<boolean>
@@ -326,6 +343,11 @@ export const Composer = memo(function Composer({
   const toast = useToast()
   const { insert: onInsert } = useChatActions()
   const [input, setInput] = useState('')
+  /** 下一步建议已被用户回绝（自己开始输入 / 采纳过）：收起 ghost，等新建议到来再显示。 */
+  const [ghostOff, setGhostOff] = useState(false)
+  useEffect(() => {
+    setGhostOff(false)
+  }, [sessionId, suggestion])
   const [pending, setPending] = useState<Picked[]>([])
   const pendingRef = useRef(pending)
   pendingRef.current = pending
@@ -609,7 +631,8 @@ export const Composer = memo(function Composer({
       }))
 
   // 插入当前轮：清空输入框交给主进程，当前步骤结束后送达；没插进去（原因已 toast）就把文字与附件放回（引用回到引用条）。
-  const insertNow = (): void => {
+  // immediate（立即插入）：不等当前步骤结束，直接中断本轮、把这条消息作为下一轮立刻发出。
+  const insertNow = (immediate = false): void => {
     const text = composer.getText()
     const q = quote
     const atts = sendable()
@@ -623,14 +646,14 @@ export const Composer = memo(function Composer({
     composer.clearHistory()
     setPending([])
     setQuote('')
-    void onInsert(full, atts).then((ok) => {
+    void onInsert(full, atts, immediate).then((ok) => {
       if (!ok) restoreToComposer(sid, full, atts)
     })
   }
 
-  const submit = (): void => {
+  const submit = (immediate = false): void => {
     if (streaming) {
-      insertNow()
+      insertNow(immediate)
       return
     }
     const text = composer.getText()
@@ -687,6 +710,22 @@ export const Composer = memo(function Composer({
         return true
       }
     }
+    // 空输入框按 Tab：采纳下一步建议，把建议原文填入输入框（不发送，可继续编辑或直接回车发送）。
+    // 其余情况（已有输入 / 输入框联想已打开）Tab 交还编辑器默认行为。
+    if (
+      key === 'tab' &&
+      plain &&
+      composer.empty &&
+      !streaming &&
+      suggestion &&
+      !ghostOff &&
+      pending.length === 0 &&
+      !quote
+    ) {
+      e.preventDefault()
+      composer.setText(suggestion, true)
+      return true
+    }
     // 双击 Esc（仅空输入框、无待发附件时）打开回滚面板；联想浮层开着时 Esc 已在上面被它吃掉。
     if (key === 'escape' && plain && !input.trim() && pending.length === 0 && !quote && !streaming) {
       const now = Date.now()
@@ -699,9 +738,16 @@ export const Composer = memo(function Composer({
       lastEscRef.current = now
       return false
     }
-    if (key !== 'enter' || !plain) return false // 其余交给编辑器（Shift+Enter 换行）
+    if (key !== 'enter') return false // 其余交给编辑器（Shift+Enter 换行）
+    // Ctrl+Enter（macOS 的 ⌘+Enter）＝ 立即插入：回合进行中才有效，否则与 Enter 同义。
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault()
+      submit(true)
+      return true
+    }
+    if (!plain) return false
     e.preventDefault()
-    submit()
+    submit(false)
     return true
   }
 
@@ -731,6 +777,7 @@ export const Composer = memo(function Composer({
   const composer = useComposerEditor({
     onChange: (text) => {
       setInput(text)
+      if (text) setGhostOff(true) // 用户自己输入（或刚采纳了建议）：收起 ghost，不再冒出来
       setSlashOff(false) // 又动了输入：Esc 收起的联想重新可唤出
     },
     onTrigger: setTrigger,
@@ -744,6 +791,10 @@ export const Composer = memo(function Composer({
   // 判定依据（技能启停、有无附件、可 @ 的名字）变了而文本没变：重新识别一次要上色的片段。
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => composer.refreshToken(), [skills, noAtts, mentionNames.join('\n')])
+
+  // 下一步建议的 ghost 提示：仅空输入、空闲、无附件 / 引用且未被回绝时显示，取代占位提示。
+  const showSuggestion =
+    Boolean(suggestion) && !ghostOff && !streaming && pending.length === 0 && !quote
 
   // 草稿按会话分开：进入会话（含挂载）换上它的草稿，没有则清空；离开（切换会话或卸载，如进入选择删除）时
   // 把当前内容存到它名下。撤销历史一并清掉，免得撤销把别的会话的内容找回来。用 layout effect，切过去时
@@ -925,7 +976,15 @@ export const Composer = memo(function Composer({
               onFocus={() => setFocused(true)}
               onBlur={() => setFocused(false)}
             />
-            {composer.empty && <div className="cf-draft__ph">{placeholder}</div>}
+            {composer.empty &&
+              (showSuggestion ? (
+                <div className="cf-draft__ghost" aria-hidden="true">
+                  <span className="cf-draft__ghost-text">{suggestion}</span>
+                  <span className="cf-draft__ghost-key">{t('cf.suggestionTab')}</span>
+                </div>
+              ) : (
+                <div className="cf-draft__ph">{placeholder}</div>
+              ))}
           </div>
           <div className="cf-box__bar">
             <button
@@ -969,14 +1028,14 @@ export const Composer = memo(function Composer({
             )}
             <ModelPanel />
             {/* 回合进行中只有一枚键：输入框有文字＝「发送」（插入当前轮），空＝「停止」（只放图标，与发送同宽不跳动）。
-                有文字时不出停止，要停先清空输入框。 */}
+                有文字时不出停止，要停先清空输入框。「立即插入」在输入框上方的待插入胶囊上。 */}
             {streaming ? (
               canInsert ? (
                 <button
                   className="cf-send"
                   type="button"
                   title={t('cf.insert.hint').replace('{name}', name)}
-                  onClick={insertNow}
+                  onClick={() => insertNow()}
                 >
                   {t('cf.send')}
                 </button>
@@ -992,7 +1051,7 @@ export const Composer = memo(function Composer({
                 </button>
               )
             ) : (
-              <button className="cf-send" type="button" disabled={!canSend} onClick={submit}>
+              <button className="cf-send" type="button" disabled={!canSend} onClick={() => submit(false)}>
                 {t('cf.send')}
               </button>
             )}

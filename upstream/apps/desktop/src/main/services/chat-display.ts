@@ -28,6 +28,7 @@ import {
   displaySummary,
   insertBody,
   isAutoNudge,
+  isClearedMarker,
   isCompactionSummary,
   isTaskNotification,
   NOTIFY_MARKER
@@ -325,6 +326,16 @@ export function toDisplayMessages(
       return
     }
 
+    // 清空上下文标记（带标记的 user 消息）：不删任何消息，只在边界画一条分隔线。
+    // `count` = 该标记之前的消息条数（界面文案「之上 N 条不再发给模型」用它）。
+    // 与压缩摘要不同：这里**不**把后续步骤并进同一气泡——清空之后的助手回复属于新的上下文，必须自己开一条。
+    if (isClearedMarker(m)) {
+      const block: DisplayBlock = { kind: 'cleared', count: curIndex }
+      out.push({ role: 'assistant', blocks: [block] })
+      lastAssistant = null
+      return
+    }
+
     // 引擎注入的自愈引导（截断续写 / 空回合追问）：不是用户说的话，不成气泡，也不断开合并链——
     // 其后的助手续写并入同一个气泡，看起来就是一次连贯的回复。
     if (isAutoNudge(m)) return
@@ -383,6 +394,28 @@ export function toDisplayMessages(
           })
         }
       }
+      return
+    }
+
+    // 回合内「立即插入」形成的单独 user 消息（不含 tool_result）：同样作为执行步骤里的节点并入当前助手气泡，
+    // 不断开合并链（其后的助手回复仍属同一条气泡）。
+    const insertedTexts = parts
+      .filter((p): p is Extract<ContentPart, { type: 'text' }> => p.type === 'text')
+      .map((p) => insertBody(p.text))
+      .filter((t): t is string => t !== null)
+    if (insertedTexts.length > 0) {
+      if (!lastAssistant) {
+        const msg: Extract<DisplayMessage, { role: 'assistant' }> = { role: 'assistant', blocks: [] }
+        out.push(msg)
+        lastAssistant = msg
+      }
+      const attachments = insertAttachmentChips(parts, curIndex)
+      for (const inserted of insertedTexts)
+        lastAssistant.blocks.push({
+          kind: 'insert',
+          text: plainTaskText(inserted),
+          ...(attachments.length ? { attachments } : {})
+        })
       return
     }
 

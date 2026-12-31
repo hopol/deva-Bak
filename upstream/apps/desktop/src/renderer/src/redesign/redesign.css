@@ -1938,6 +1938,10 @@ body.cf-resizing-y * {
 .cf-msg.is-compaction {
   grid-template-columns: minmax(0, 1fr);
 }
+/* 清空上下文分隔线：同样不占头像列，胶囊与分隔线占满整行（见 .msg__cleared） */
+.cf-msg.is-cleared {
+  grid-template-columns: minmax(0, 1fr);
+}
 .cf-notify {
   display: inline-flex;
   align-items: center;
@@ -2709,6 +2713,38 @@ button.cf-mask__pill:hover {
   pointer-events: none;
   user-select: none;
 }
+/* 下一步建议 ghost 提示（空输入框时出现在占位提示的位置）：淡字预览建议原文，右侧小键帽提示 Tab 采纳。 */
+.cf-draft__ghost {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  right: 2px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--fg-subtle);
+  opacity: 0.8;
+  pointer-events: none;
+  user-select: none;
+}
+.cf-draft__ghost-text {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+.cf-draft__ghost-key {
+  flex: none;
+  margin-left: auto;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-inset);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
 /* 开头会生效的 /指令（已启用技能、整条只有它的 /compact /rewind）：只上色，不加底色。 */
 .cf-slash-token {
   color: var(--accent);
@@ -2830,6 +2866,17 @@ button.cf-mask__pill:hover {
 /* 待送达的插入消息胶囊：外观同后台任务胶囊（.cf-bg__pill），图标与「待插入」用主题色 */
 .cf-ins__pill {
   cursor: default;
+}
+/* 胶囊上的「立即插入」：主题色强调，悬停不变红 */
+.cf-bg__stop.cf-ins__now {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  font-weight: 600;
+}
+.cf-bg__stop.cf-ins__now:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-tint);
 }
 .cf-ins__icon {
   flex: none;

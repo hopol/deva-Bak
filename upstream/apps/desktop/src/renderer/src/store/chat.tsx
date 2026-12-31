@@ -206,6 +206,8 @@ export type ChatBlock =
    * 一个节点（「此前 N 步已压缩为摘要」，不计入步数）；否则是两轮之间自成一条的分隔提示（first = 前面没有消息）。
    */
   | { kind: 'compaction'; summary: string; steps?: number; first?: boolean }
+  /** 清空上下文分隔线（不删消息，只画线）。count = 该标记之前的消息条数。 */
+  | { kind: 'cleared'; count: number }
   /**
    * 回合进行中插入、已交给模型的消息：执行步骤里的一个节点，排在它送达时的两步之间（不计入步数）。
    * 送达前的消息不在这里，显示在输入框上方的胶囊里（见 pendingInserts）。attachments = 随它送达的附件。
@@ -390,12 +392,36 @@ interface ChatContextValue {
    */
   deleteTurns: (turnIndices: number[]) => Promise<boolean>
   /**
+   * 清空上下文：在记录末尾插一条边界标记（不删消息），之后模型只看得到标记之后的内容。
+   * 返回是否已清空；会话正流式时不改（主进程另有同样的检查）。
+   */
+  clearContext: () => Promise<boolean>
+  /** 撤销最后一次清空：摘掉最后一条清空标记，模型视图退回清理前。返回是否已撤。 */
+  undoClear: () => Promise<boolean>
+  /**
+   * 从某一条清空处分支出新会话并切过去（继承那次清空之前的全部历史）。
+   * `at` = 清空标记在记录里的绝对下标（cleared 块的 count）；省略 = 最后一条清空。
+   * 返回是否已建。
+   */
+  branchFromClear: (at?: number) => Promise<boolean>
+  /**
+   * 归档清空前的记录：把最后一次清空之前的全部历史另存为一条已归档的新对话，
+   * 并把这段历史从当前对话移除（当前对话只保留清空之后的内容）；不切换当前对话。
+   * 返回是否已归档；会话正流式时不操作（主进程另有同样的检查）。
+   */
+  archiveBeforeClear: () => Promise<boolean>
+  /**
+   * 删除清空前的记录：永久移除最后一次清空之前的全部消息与该清空标记，当前对话只保留清空之后的内容。
+   * 返回是否已删除；会话正流式时不操作（主进程另有同样的检查）。
+   */
+  deleteBeforeClear: () => Promise<boolean>
+  /**
    * 全部清除某会话的上下文（消息、待办、边车、检查点），对话本身保留、标题回到自动标题——
    * 相当于把这段对话倒空继续用。成功后以主进程重建的历史（空）就地替换消息。
    * 该会话正在进行 / 压缩 / 回滚时不执行，返回 false（避免改写正被 Agent 循环原地改写的 messages）。
    * sessionId 缺省为当前会话。
    */
-  clearContext: (sessionId?: string) => Promise<boolean>
+  clearAllContext: (sessionId?: string) => Promise<boolean>
   /**
    * 检查点回滚当前会话：回到第 turn 轮开始之前（mode 见 RewindMode，force = 勾选覆盖的冲突文件）。
    * 成功后以主进程重建的历史就地替换消息。该会话正流式生成时直接回 busy，不发请求。
@@ -466,6 +492,11 @@ interface ChatContextValue {
   ) => Promise<ResolveAutotaskResult>
   /** 当前会话的待办清单状态（输入框上方的进度胶囊 + 清单面板）。无进行中的清单时 active 为 null。 */
   todos: TodoState
+  /**
+   * 当前会话的下一步建议（空串 = 无）：回合正常结束后由主进程单独请求并推送，输入框以 ghost 提示展示，
+   * 按 Tab 采纳进输入框（不自动发送，不写进对话历史）。
+   */
+  suggestion: string
   /** 手动取消当前会话的清单（不再进行）：胶囊收起，下一条消息告知模型。回合进行中主进程不受理。 */
   cancelTodoList: () => void
   /**
@@ -483,13 +514,15 @@ interface ChatContextValue {
    * 回合恰好已经结束则改走普通发送。返回是否发出（false 时原因已 toast，调用方把文字与附件放回输入框）。
    * 可以带附件，只有附件没有文字也行。
    */
-  insert: (text: string, attachments?: SendAttachment[]) => Promise<boolean>
+  insert: (text: string, attachments?: SendAttachment[], immediate?: boolean) => Promise<boolean>
   /** 当前会话待送达的插入消息（输入框上方的胶囊），按插入先后。 */
   pendingInserts: PendingInsertInfo[]
   /** 当前（主）对话里还有成员在做、等主角色汇总的派发组（对话末尾的「前端、后端已完成」提示）。 */
   memberProgress: MemberProgressGroup[]
   /** 撤回当前会话全部待送达的插入消息，返回合并后的原文（已送达或没有则为空串）与附件。 */
   withdrawInserts: () => Promise<{ text: string; attachments: SendAttachment[] }>
+  /** 立即送达当前会话待插入的消息：中断当前轮，让队里的消息马上作为下一轮发出。 */
+  interruptInserts: () => Promise<boolean>
   /**
    * 订阅「插入消息被退回」（回合被停止或出错时还没送达）：(sessionId, 原文, 附件)。返回取消订阅函数。
    * 由输入框所在的外壳把原文与附件放回对应会话的输入框。
@@ -522,6 +555,11 @@ const ACTION_KEYS: Record<ChatActionKey, true> = {
   deleteSessions: true,
   deleteTurns: true,
   clearContext: true,
+  undoClear: true,
+  branchFromClear: true,
+  archiveBeforeClear: true,
+  deleteBeforeClear: true,
+  clearAllContext: true,
   rewindApply: true,
   rewindUndo: true,
   mountFocus: true,
@@ -537,6 +575,7 @@ const ACTION_KEYS: Record<ChatActionKey, true> = {
   removeMember: true,
   insert: true,
   withdrawInserts: true,
+  interruptInserts: true,
   onInsertsReturned: true
 }
 
@@ -615,6 +654,8 @@ function displayToMessages(dms: DisplayMessage[]): ChatMessage[] {
           ...(b.steps !== undefined ? { steps: b.steps } : {}),
           ...(b.first ? { first: true } : {})
         }
+      // 清空上下文分隔线：只画线，旧消息仍在上方照常显示。
+      if (b.kind === 'cleared') return { kind: 'cleared', count: b.count }
       // 历史回填：请求失败红框（原样复原错误文案）。
       if (b.kind === 'error') return { kind: 'error', message: b.message }
       // 历史回填：角色名片按持久化终态复原（pending/accepted/rejected）。
@@ -899,6 +940,7 @@ function hasVisibleAnswer(blocks: ChatBlock[]): boolean {
  *   通篇为空才补一条「被拒绝」。**绝不并入空回合**：那会把拒绝谎报成上下文问题，误导排查；
  * - 自然结束（end_turn/stop）却通篇无可见回复：本轮未产生回复（原因不确定，文案不臆断）；
  * - aborted（用户主动停止）：标一条「已中止」——中止前的半截内容会随历史保留，得看得出是被打断的；
+ *   interrupted（被「立即插入」的消息打断，马上接着起下一轮）不补：那不是用户要停下来；
  * - step_limit（定时任务达到步数上限）：标一条「已达到步数上限」——任务可能没做完；
  * - repeated（同一工具同参数同结果连续出现到上限，被停下）：标一条说明；
  * - degenerate（回复陷入逐字复读，重试后仍如此，被停下）：标一条说明；
@@ -906,8 +948,9 @@ function hasVisibleAnswer(blocks: ChatBlock[]): boolean {
  * 与主进程 recordTurnNotice / runScheduledTurn 同一套规则，故重开对话后所见一致。
  * 无需补提示时返回原数组引用（updateLastAssistant 据引用相等短路，不触发无谓重渲染）。
  */
-function appendTerminalNotice(blocks: ChatBlock[], stopReason: string): ChatBlock[] {
-  if (stopReason === 'aborted') return [...blocks, { kind: 'notice', code: 'aborted' }]
+function appendTerminalNotice(blocks: ChatBlock[], stopReason: string, interrupted?: boolean): ChatBlock[] {
+  if (stopReason === 'aborted')
+    return interrupted ? blocks : [...blocks, { kind: 'notice', code: 'aborted' }]
   if (stopReason === 'step_limit') return [...blocks, { kind: 'notice', code: 'step_limit' }]
   if (stopReason === 'repeated') return [...blocks, { kind: 'notice', code: 'repeated' }]
   if (stopReason === 'degenerate') return [...blocks, { kind: 'notice', code: 'degenerate' }]
@@ -946,6 +989,14 @@ function setLastDuration(list: ChatMessage[], durationMs: number | undefined): C
 function dropEmptyAssistantTail(list: ChatMessage[]): ChatMessage[] {
   const last = list[list.length - 1]
   return last?.role === 'assistant' && last.blocks.length === 0 ? list.slice(0, -1) : list
+}
+
+/** 末条助手消息没有可见回复（空 / 只有思考块）则去掉；否则原样返回。用于被「立即插入」打断的那一轮。 */
+function dropEmptyAnswerTail(list: ChatMessage[]): ChatMessage[] {
+  const last = list[list.length - 1]
+  if (last?.role !== 'assistant') return list
+  const visible = last.blocks.some((b) => b.kind !== 'thinking')
+  return visible ? list : list.slice(0, -1)
 }
 
 /**
@@ -1207,6 +1258,21 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
     map.set(sid, st)
     todoStatesRef.current = map
     setTodoStates(map)
+  }, [])
+
+  // 各会话的下一步建议（键=sessionId）：只由主进程的 suggestions 事件更新（回合结束后单独请求补发；
+  // 新回合开始 / 用户发送 / 删除或改写历史时清除）。
+  const [suggestionStates, setSuggestionStates] = useState<Map<string, string>>(() => new Map())
+  const suggestionStatesRef = useRef(suggestionStates)
+  const setSuggestionState = useCallback((sid: string, text: string | null): void => {
+    const cur = suggestionStatesRef.current.get(sid) ?? ''
+    const next = text ?? ''
+    if (cur === next) return
+    const map = new Map(suggestionStatesRef.current)
+    if (next) map.set(sid, next)
+    else map.delete(sid)
+    suggestionStatesRef.current = map
+    setSuggestionStates(map)
   }, [])
 
   // 各会话待送达的插入消息（键=sessionId）：只由主进程的 inserts 事件更新（插入 / 送达 / 撤回 / 回合结束都会推）。
@@ -1472,6 +1538,7 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
       //（手机端 / 定时任务）当本地回合呈现：缓存着该会话就补用户气泡 + 空助手位并置流式；没缓存但正在看
       //（还在载入）→ 经 attachSession 接上；都不是 → 不建空壳，打开时由 attachSession 接上。
       if (ev.type === 'turn_start') {
+        setSuggestionState(sid, null) // 新一轮开始：上一轮的建议作废
         void refreshSessions() // 新会话 / 标题 / 排序
         if (localStreaming) return
         if (!bgStartedRef.current.has(sid)) bgStartedRef.current.set(sid, Date.now())
@@ -1496,6 +1563,13 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
       // 没缓存的不必管——下次打开从磁盘重载，边车里已是终态。
       if (ev.type === 'card_resolved') {
         if (runtimesRef.current.has(sid)) patchCardBlocks(sid, (blocks) => resolveProposalCard(blocks, ev))
+        return
+      }
+
+      // 下一步建议同样是会话级的（回合结束后主进程单独补发，turnId 为空串）：不论是否正流式都记下，
+      // 当前会话的输入框据此显示 ghost 提示；空 / null = 清除。
+      if (ev.type === 'suggestions') {
+        setSuggestionState(sid, ev.text)
         return
       }
 
@@ -1576,14 +1650,18 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
             compacting: false,
             // /compact：撤掉预留的空助手位（结果已 toast，不补空回合提示）。否则先收敛仍未决的
             // 交互卡（用户中断时最常见），再据终止原因补「中断说明」：截断/空回合给出可见提示，正常回合原样短路。
+            // 被「立即插入」打断的（interrupted）：不补中断说明，且把还没有任何可见内容的助手位撤掉
+            // （只思考到一半就被打断的那轮不留空壳）——紧接着那条插话会以新一轮的用户气泡接上。
             messages: compactDrop
               ? dropEmptyAssistantTail(r.messages)
-              : setLastDuration(
-                  updateLastAssistant(settleOpenCards(r.messages), (b) =>
-                    appendTerminalNotice(b, ev.stopReason)
-                  ),
-                  ev.durationMs
-                )
+              : ev.interrupted
+                ? dropEmptyAnswerTail(settleOpenCards(r.messages))
+                : setLastDuration(
+                    updateLastAssistant(settleOpenCards(r.messages), (b) =>
+                      appendTerminalNotice(b, ev.stopReason)
+                    ),
+                    ev.durationMs
+                  )
           }))
           // 压缩过：以主进程为准重载（画出压缩提示、刷新图片 ref）。主进程在发 done 后同步补记终态提示并落盘，
           // 早于本层 loadSession 请求到达，故重载拿到的已含本轮 notices。
@@ -1874,6 +1952,8 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
       const atts = attachments ?? []
       // 只挡「本会话」正在进行的回合——别的会话流式与否，都不影响此处发送（多对话并行的关键）。
       if ((!body && atts.length === 0) || runtimesRef.current.get(sid)?.streaming) return false
+      // 用户自己发了消息：上一轮的下一步建议随即收起。
+      setSuggestionState(sid, null)
 
       // 生效模型：优先「本对话已选」——绑定覆盖层的 model（刚在对话里切换、尚未落库）或已落库会话属性的
       // model，均为引用 `"pid:mid"`；解析不到（未选 / 已删除）再回落全局默认 activeModel。
@@ -2019,7 +2099,12 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
     }
 
     // 回合进行中插入（见 ChatContextValue.insert）。模型只在来不及送达、改作下一轮发出时用作回落，解析同 send。
-    const insert = async (text: string, attachments?: SendAttachment[]): Promise<boolean> => {
+    // immediate：不等当前步骤结束，直接中断本轮、把这条消息作为下一轮立刻发出（见主进程 insertMessage）。
+    const insert = async (
+      text: string,
+      attachments?: SendAttachment[],
+      immediate?: boolean
+    ): Promise<boolean> => {
       const sid = sessionIdRef.current
       const body = text.trim()
       const atts = attachments ?? []
@@ -2043,7 +2128,8 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
             baseURL: model.provider.apiHost,
             model: model.model.id
           },
-          ...(atts.length ? { attachments: atts } : {})
+          ...(atts.length ? { attachments: atts } : {}),
+          ...(immediate ? { immediate: true } : {})
         })
         if (r.ok) return true
         // 回合恰好已经结束：照常发出，开始新的一轮。
@@ -2061,6 +2147,14 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
         return await window.deva.chat.withdrawInserts(sessionIdRef.current)
       } catch {
         return { text: '', attachments: [] }
+      }
+    }
+
+    const interruptInserts = async (): Promise<boolean> => {
+      try {
+        return await window.deva.chat.interruptInserts(sessionIdRef.current)
+      } catch {
+        return false
       }
     }
 
@@ -2127,6 +2221,7 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
       void (async () => {
         await window.deva.chat.deleteSession(id, projectPathRef.current)
         dropRuntime(id)
+        setSuggestionState(id, null)
         // 一并清掉该会话的绑定覆盖层（若有），避免残留。
         if (bindingsRef.current.has(id)) {
           const map = new Map(bindingsRef.current)
@@ -2196,6 +2291,7 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
         for (const id of ids) {
           await window.deva.chat.deleteSession(id, path)
           dropRuntime(id)
+          setSuggestionState(id, null)
         }
         // 一并清掉这些会话的绑定覆盖层（若有）。
         if (ids.some((id) => bindingsRef.current.has(id))) {
@@ -2223,6 +2319,7 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
       const path = projectPathRef.current
       const dms = await window.deva.chat.deleteTurns(id, path, turnIndices)
       if (!dms) return false
+      setSuggestionState(id, null)
       if (sessionIdRef.current !== id) return true
       patchRuntime(id, (r) => ({ ...r, messages: displayToMessages(dms) }))
       // updatedAt 变了 → 刷新左侧列表使排序即时更新（标题不重算，保持稳定）。
@@ -2232,14 +2329,75 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
       return true
     }
 
+    // 清空上下文：与 deleteTurns 同形——主进程插标记并重建展示气泡，此处就地替换。
+    // 流式中不清（主进程另有同样的检查）；返回是否已清空。
+    const clearContext = async (): Promise<boolean> => {
+      const id = sessionIdRef.current
+      if (runtimesRef.current.get(id)?.streaming) return false
+      const dms = await window.deva.chat.clearContext(id)
+      if (!dms) return false
+      setSuggestionState(id, null)
+      if (sessionIdRef.current !== id) return true
+      patchRuntime(id, (r) => ({ ...r, messages: displayToMessages(dms) }))
+      return true
+    }
+
+    // 撤销最后一次清空：摘掉那条标记，模型视图退回清理前的状态。
+    const undoClear = async (): Promise<boolean> => {
+      const id = sessionIdRef.current
+      if (runtimesRef.current.get(id)?.streaming) return false
+      const dms = await window.deva.chat.undoClear(id)
+      if (!dms) return false
+      if (sessionIdRef.current !== id) return true
+      patchRuntime(id, (r) => ({ ...r, messages: displayToMessages(dms) }))
+      return true
+    }
+
+    // 从某一条清空处分出新会话（at 省略 = 最后一条）：拿到新 id 后刷新列表并切过去。
+    const branchFromClear = async (at?: number): Promise<boolean> => {
+      const id = sessionIdRef.current
+      if (runtimesRef.current.get(id)?.streaming) return false
+      const r = await window.deva.chat.branchFromClear(id, at)
+      if (!r) return false
+      await refreshSessions()
+      selectSession(r.id)
+      return true
+    }
+
+    // 归档清空前的记录：主进程另存一条已归档的新对话，并把清空前的历史从当前对话移除；
+    // 当前对话只保留清空后的内容。不切换当前对话，刷新列表让新归档对话出现。
+    const archiveBeforeClear = async (): Promise<boolean> => {
+      const id = sessionIdRef.current
+      if (runtimesRef.current.get(id)?.streaming) return false
+      const r = await window.deva.chat.archiveBeforeClear(id)
+      if (!r) return false
+      if (sessionIdRef.current === id || runtimesRef.current.has(id))
+        patchRuntime(id, (rt) => ({ ...rt, messages: displayToMessages(r.messages) }))
+      await refreshSessions()
+      return true
+    }
+
+    // 删除清空前的记录：主进程移除清空前的全部消息与清空标记，当前对话只保留清空后的内容。
+    const deleteBeforeClear = async (): Promise<boolean> => {
+      const id = sessionIdRef.current
+      if (runtimesRef.current.get(id)?.streaming) return false
+      const dms = await window.deva.chat.deleteBeforeClear(id)
+      if (!dms) return false
+      if (sessionIdRef.current === id || runtimesRef.current.has(id))
+        patchRuntime(id, (rt) => ({ ...rt, messages: displayToMessages(dms) }))
+      await refreshSessions()
+      return true
+    }
+
     // 全部清除：把某会话倒空（消息 + 上下文边车），对话本身留着。主进程重建的（空）历史就地替换。
     // 流式中不清（该会话正被 Agent 循环原地改写 messages）；主进程另有同样的检查，被拒时回 null。
-    const clearContext = async (sessionId?: string): Promise<boolean> => {
+    const clearAllContext = async (sessionId?: string): Promise<boolean> => {
       const id = sessionId ?? sessionIdRef.current
       if (runtimesRef.current.get(id)?.streaming) return false
       const path = projectPathRef.current
-      const dms = await window.deva.chat.clearContext(id, path)
+      const dms = await window.deva.chat.clearAllContext(id, path)
       if (!dms) return false
+      setSuggestionState(id, null)
       // 换到别的会话清了：它下次打开自然读到空历史，不必在此替换。
       if (sessionIdRef.current !== id) {
         void refreshSessions()
@@ -2257,6 +2415,7 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
     // 检查点回滚 / 撤销：与 deleteTurns 同形——主进程改写历史并重建展示气泡，此处就地替换并刷新列表排序。
     // 已切走但仍有活动态缓存的会话也要替换：selectSession 见缓存即直接呈现、不重载，不换就会显示旧历史。
     const applyRewound = async (id: string, dms: DisplayMessage[]): Promise<void> => {
+      setSuggestionState(id, null)
       if (sessionIdRef.current === id || runtimesRef.current.has(id))
         patchRuntime(id, (r) => ({ ...r, messages: displayToMessages(dms) }))
       const path = projectPathRef.current
@@ -2418,6 +2577,11 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
       deleteSessions,
       deleteTurns,
       clearContext,
+      undoClear,
+      branchFromClear,
+      archiveBeforeClear,
+      deleteBeforeClear,
+      clearAllContext,
       rewindApply,
       rewindUndo,
       currentBinding,
@@ -2432,6 +2596,7 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
       resolveProposal,
       resolveAutotask,
       todos: todoStates.get(currentSessionId) ?? EMPTY_TODOS,
+      suggestion: suggestionStates.get(currentSessionId) ?? '',
       cancelTodoList,
       stopSubagent,
       removeMember,
@@ -2439,6 +2604,7 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
       pendingInserts: insertStates.get(currentSessionId) ?? NO_INSERTS,
       memberProgress: progressStates.get(currentSessionId) ?? NO_PROGRESS,
       withdrawInserts,
+      interruptInserts,
       onInsertsReturned
     }
   }, [
@@ -2449,6 +2615,8 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
     currentSessionId,
     todoStates,
     setTodoState,
+    suggestionStates,
+    setSuggestionState,
     insertStates,
     progressStates,
     messages,
@@ -2486,6 +2654,7 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
       draftSession: value.draftSession,
       pendingCards: value.pendingCards,
       todos: value.todos,
+      suggestion: value.suggestion,
       pendingInserts: value.pendingInserts,
       memberProgress: value.memberProgress
     }),
@@ -2498,6 +2667,7 @@ export function ChatProvider({ children }: { children: ReactNode }): React.JSX.E
       value.draftSession,
       value.pendingCards,
       value.todos,
+      value.suggestion,
       value.pendingInserts,
       value.memberProgress
     ]

@@ -71,6 +71,8 @@ import {
 } from './checkpoints'
 import {
   compactSession,
+  insertText,
+  lapStartOf,
   lastTurnStart,
   modelMessages,
   modelStart,
@@ -103,7 +105,7 @@ import {
   notifyTitle,
   notifyPending
 } from './chat-state'
-import { toDisplayMessages } from './chat-display'
+import { insertAttachmentChips, plainTaskText, toDisplayMessages } from './chat-display'
 import {
   systemPrompt,
   sealedSystemPrompt,
@@ -118,6 +120,7 @@ import { pendingNotices, takeNotices, wakeForNotices } from './background-tasks'
 import { roleHome } from './role-home'
 import { buildMountTool } from './workspace-mount'
 import { pendingHandoffs, deliverResult, finishInform, taskAsks, reportTaskAsk } from './chat-task-handoff'
+import { cancelNextSuggestion, requestNextSuggestions } from './next-suggestions'
 import {
   memberDispatches,
   markDispatchesDelivered,
@@ -170,8 +173,8 @@ export interface TurnOutcome {
   text: string
   /** 失败原因（出错时）。 */
   errorMessage?: string
-  /** 被中止的原因（只记能区分的：对话被删除）；手动停止与退出应用不记，后者看 shuttingDown。 */
-  abortCause?: 'deleted'
+  /** 被中止的原因（只记能区分的：对话被删除 / 被插入的消息打断）；手动停止与退出应用不记，后者看 shuttingDown。 */
+  abortCause?: 'deleted' | 'interrupt'
   /** 绑定任务的定时运行轮：本轮交给主角色的结果（见 handoff.ts）；没交接则缺省。 */
   handoff?: { summary: string; needsAction: boolean }
 }
@@ -195,6 +198,8 @@ function sameRoot(a: string | null, b: string | null): boolean {
 
 /** 广播回合开始：本轮用户消息（历史末条）按展示形态带出，与重载后看到的气泡一致。 */
 export function emitTurnStart(turnId: string, sessionId: string, history: Message[]): void {
+  // 新一轮开始：上一轮留下的下一步建议（含还在途的请求）作废。
+  cancelNextSuggestion(sessionId)
   // 已归档的对话开始新一轮（发消息 / 定时任务运行 / 后台任务通知）即移回列表：渲染层收到 turn_start
   // 会重拉列表，故须在发出前落盘。
   if (getSession(sessionId)?.archived) setSessionArchived(sessionId, false)
@@ -220,6 +225,7 @@ function emitInserts(sessionId: string): void {
 /**
  * 回合进行中插入一条消息（桌面 chat:insert 与手机端共用）。见 ChatInsertRequest / pendingInserts。
  * dispatchId：主智能体派给成员的任务插进成员当前的工作（见 chat-members.ts sendToMember）。
+ * immediate：不等当前步骤结束，直接中断本轮、把这条消息作为下一轮立刻发出（见 flushInserts）。
  */
 export function insertMessage(req: ChatInsertRequest, fromRemote = false, dispatchId?: string): ChatInsertResult {
   const text = req.text.trim()
@@ -239,7 +245,22 @@ export function insertMessage(req: ChatInsertRequest, fromRemote = false, dispat
   if (queue) queue.push(entry)
   else pendingInserts.set(req.sessionId, [entry])
   emitInserts(req.sessionId)
+  // 立即插入：排在队里的消息照常由本轮收尾接力发出（flushInserts 认 abortCause === 'interrupt'），
+  // 这里只负责把正在进行的这一轮停掉——与按停止键同一条链路（取消流、杀命令进程树、给未执行的工具补占位）。
+  if (req.immediate) abortTurn(turnId, 'interrupt')
   return { ok: true }
+}
+
+/**
+ * 立即送达某会话待插入的消息：中断当前步骤（模型请求 / 工具执行），但本轮不结束——runTurn 会把队里的消息
+ * 并入同一轮继续请求模型。没有待插入消息、对话不忙或当前轮不接受插入时返回 false。
+ */
+export function interruptInserts(sessionId: string): boolean {
+  const turnId = busySessions.get(sessionId)
+  if (!turnId || !insertableTurns.has(turnId)) return false
+  if (!pendingInserts.get(sessionId)?.length) return false
+  abortTurn(turnId, 'interrupt')
+  return true
 }
 
 /** 取走某会话全部待送达的插入消息：原文合并成一段，附件按插入先后排、按路径去重（没有则 null）。 */
@@ -260,16 +281,45 @@ export function takeInserts(sessionId: string): TakenInserts | null {
 }
 
 /**
+ * 把待插入消息并入当前回合的记录（立即插入打断当前步骤后、继续请求模型之前）：
+ * 作为一条单独的 user 消息追加（插入标记与随工具结果送达的同形），并通知渲染层画进当前助手气泡。
+ */
+async function deliverInsertsInTurn(
+  sessionId: string,
+  turnId: string,
+  history: Message[],
+  adapter: 'anthropic' | 'openai' | 'responses'
+): Promise<boolean> {
+  const taken = takeInserts(sessionId)
+  if (!taken) return false
+  const delivery = await buildInsertDelivery(taken, adapter)
+  const parts: ContentPart[] = [
+    ...delivery.parts,
+    { type: 'text', text: insertText(delivery.text, isEn()) }
+  ]
+  const attachments = insertAttachmentChips(parts, history.length)
+  history.push({ role: 'user', content: parts })
+  emit(turnId, sessionId, {
+    type: 'insert',
+    text: plainTaskText(delivery.text),
+    ...(attachments.length ? { attachments } : {})
+  })
+  return true
+}
+
+/**
  * 回合收尾时仍未送达的插入消息：正常结束 → 合并成一条普通消息发出，自动开始下一轮（返回 true）；
  * 被停止 / 出错 / 正在退出 → 退回输入框。须在解除忙状态之后调用（发出走的是 sendMessage）。
+ * interrupted：本轮是被「立即插入」打断的（abortCause === 'interrupt'，见 insertMessage）——照常接着发出，
+ * 不把消息退回输入框。
  */
-function flushInserts(sessionId: string, endReason: StopReason): boolean {
+function flushInserts(sessionId: string, endReason: StopReason, interrupted: boolean): boolean {
   const queue = pendingInserts.get(sessionId)
   if (!queue?.length) return false
   const { text, attachments } = takeInserts(sessionId) as TakenInserts
   const giveBack = (): void =>
     emit('', sessionId, { type: 'inserts_returned', text, ...(attachments.length ? { attachments } : {}) })
-  if (endReason === 'aborted' || endReason === 'error' || shuttingDown) {
+  if (endReason === 'error' || shuttingDown || (endReason === 'aborted' && !interrupted)) {
     giveBack()
     return false
   }
@@ -371,7 +421,7 @@ export async function runTurn(
   const fromRemote = trigger === 'remote'
   // 调度器发起（定时任务）：无人值守，不能停下等用户——工具表、系统提示词、步数上限随之调整，其余与普通对话完全相同。
   const scheduled = trigger === 'schedule'
-  const controller = new AbortController()
+  let controller = new AbortController()
   const startedAt = Date.now()
   // 登记为忙之前只取收尾（catch / finally）也要用的几项，它们都不会抛错：ensureSession 读盘失败自行容错，
   // resolveModelRef 解析不了即回落。其余准备（角色、工具表、项目说明、压缩……）一律放在登记之后的 try 里——
@@ -430,12 +480,14 @@ export async function runTurn(
   // max_tokens 记截断，refusal（模型拒绝 / 内容策略拦截）无正文时记「被拒绝」——绝不并进空回合，
   // 否则会把一次拒绝谎报成「上下文接近上限」；自然结束却无可见回复才记空回合；
   // aborted（用户主动停止）记「已中止」——中止前产出的半截内容已随历史落盘，重开后须看得出
-  // 这一轮是被打断的，而不是模型只答了这么多；repeated（原地打转被停下）记一条说明。
+  // 这一轮是被打断的，而不是模型只答了这么多（被「立即插入」打断的不记：用户马上就看到下一轮，
+  // 历史里也已有插话那条消息）；repeated（原地打转被停下）记一条说明。
   const recordTurnNotice = (stopReason: StopReason, errorMessage?: string): void => {
     const after = history.length
     const notices = (session.notices ??= [])
     if (stopReason === 'error') notices.push({ after, kind: 'error', message: errorMessage })
-    else if (stopReason === 'aborted') notices.push({ after, kind: 'notice', code: 'aborted' })
+    else if (stopReason === 'aborted' && abortCauses.get(turnId) !== 'interrupt')
+      notices.push({ after, kind: 'notice', code: 'aborted' })
     else if (stopReason === 'repeated') notices.push({ after, kind: 'notice', code: 'repeated' })
     else if (stopReason === 'degenerate') notices.push({ after, kind: 'notice', code: 'degenerate' })
     else if (stopReason === 'step_limit') notices.push({ after, kind: 'notice', code: 'step_limit' })
@@ -455,6 +507,24 @@ export async function runTurn(
     recordTurnDuration(session, turnStart, ms)
     return ms
   }
+
+  // 上一轮没走到收尾（进程崩溃 / 被强杀 / 关窗途中被中止）：它留下的 turnOpen 仍是 true。
+  // 给那一段的**末尾**（= 崩溃时历史的长度）补一条「已中止」提示，让「继续」被认成同一轮次
+  // （见 model-view.ts 的 lapStartOf）——否则「轮次内保留思考」会在崩溃后把同一件事当成新一轮、把思考丢掉。
+  if (session.turnOpen) {
+    // 锚点 = 新一条用户消息的下标（`after` 的语义是「前方的消息条数」）。
+    // 起轮时新消息已经 push 进 history 了，故取 lastTurnStart 而不是 history.length。
+    const at = lastTurnStart(history)
+    const notices = (session.notices ??= [])
+    const dup = notices.some((nt) => nt.after === at && (nt.kind === 'error' || nt.code === 'aborted'))
+    if (at > 0 && !dup) {
+      notices.push({ after: at, kind: 'notice', code: 'aborted' })
+      session.notices = notices
+    }
+  }
+  // 本轮进行中标记（收尾时清掉，见 finally）：崩溃后下一次开轮据此知道「上一轮没答完」。
+  session.turnOpen = true
+  saveProject(sessionId)
 
   activeTurns.set(turnId, controller)
   busySessions.set(sessionId, turnId)
@@ -647,7 +717,15 @@ export async function runTurn(
     session.promptShape = promptShape(system, tools)
 
     // 主轮 = depth 0：可问询（定时任务除外）、可派生子智能体、由本封装发终态 done（嵌套调用不发 done）。
-    const { stopReason, errorMessage, text } = await runAgentLoop({
+    // 立即插入：当前步骤被中断（stopReason=aborted 且原因是 interrupt）时不结束本轮——把待插入消息并入同一轮，
+    // 换一个新的取消控制器继续请求模型，界面与持久化都保持同一个助手气泡（插入节点在步骤里）。
+    let stopReason: StopReason = 'error'
+    let errorMessage: string | undefined
+    let text = ''
+    for (;;) {
+      activeTurns.set(turnId, controller)
+      ctx.signal = controller.signal
+      const result = await runAgentLoop({
       turnId,
       sessionId,
       history,
@@ -665,6 +743,8 @@ export async function runTurn(
       interactive: !unattended,
       allowAskUser: !unattended,
       allowSubagents: true,
+      // 「轮次内保留思考」的边界（见 model-view.ts 的 lapStartOf）：每步现算，轮中压缩会改下标。
+      lapStart: () => lapStartOf(history, session.notices ?? []),
       // 项目成员：主对话的交互轮附成员名单、受理成员工具；成员会话受理 read_main / report_to_main / reply_task。
       listMembers: !unattended && !isMember ? () => memberListing(sessionId) : undefined,
       memberTool: isMember
@@ -734,8 +814,27 @@ export async function runTurn(
         lastInput = 0
         turnStart = lastTurnStart(history) + 1
       })
+      })
+      stopReason = result.stopReason
+      errorMessage = result.errorMessage
+      text = result.text
+      if (stopReason === 'aborted' && abortCauses.get(turnId) === 'interrupt') {
+        if (await deliverInsertsInTurn(sessionId, turnId, history, turnModel.adapter)) {
+          abortCauses.delete(turnId)
+          controller = new AbortController()
+          saveProject(sessionId)
+          publishStepSaved(sessionId)
+          continue
+        }
+      }
+      break
+    }
+    emit(turnId, sessionId, {
+      type: 'done',
+      stopReason,
+      durationMs: finishDuration(),
+      ...(stopReason === 'aborted' && abortCauses.get(turnId) === 'interrupt' ? { interrupted: true } : {})
     })
-    emit(turnId, sessionId, { type: 'done', stopReason, durationMs: finishDuration() })
     // 终态提示持久化（须在 finally 落盘前执行）：错误红框 / 截断 / 空回合入 notices 边车。
     recordTurnNotice(stopReason, errorMessage)
     endReason = stopReason
@@ -748,6 +847,8 @@ export async function runTurn(
     recordTurnNotice('error', message)
     replyError = message
   } finally {
+    // 本轮走到收尾：清掉「进行中」标记（见开轮时 session.turnOpen = true）。
+    session.turnOpen = undefined
     activeTurns.delete(turnId)
     remoteTurns.delete(turnId)
     turnWaitMs.delete(turnId)
@@ -774,9 +875,12 @@ export async function runTurn(
     markBrowserTurnEnded(sessionId)
     insertableTurns.delete(turnId)
     collectBlobs(session)
-    // 还有来不及送达的插入消息、本轮又是正常结束：马上作为下一轮发出（见 flushInserts），这一轮不算回复完成。
+    // 本轮被「立即插入」打断（见 insertMessage）：接着把插话作为下一轮立刻发出，不留「已中止」提示。
+    const interrupted = abortCauses.get(turnId) === 'interrupt'
+    // 还有来不及送达的插入消息、本轮又是正常结束（或被立即插入打断）：马上作为下一轮发出（见 flushInserts），
+    // 这一轮不算回复完成。
     const continues =
-      endReason !== 'aborted' &&
+      (endReason !== 'aborted' || interrupted) &&
       endReason !== 'error' &&
       !shuttingDown &&
       (pendingInserts.get(sessionId)?.length ?? 0) > 0
@@ -812,8 +916,8 @@ export async function runTurn(
     // 成员会话：本轮已送达的派发（须在 flushInserts 取走插入之前看：来不及送达的派来的任务，改作下一轮发出，
     // 留给下一轮的最终回复交差）。
     const memberDelivered = isMember ? deliveredDispatchIds(sessionId) : null
-    // 来不及送达的插入消息：正常结束就接着发出，停止 / 出错则退回输入框。
-    const continued = flushInserts(sessionId, endReason)
+    // 来不及送达的插入消息：正常结束就接着发出，停止 / 出错则退回输入框（被立即插入打断的照常发出）。
+    const continued = flushInserts(sessionId, endReason, interrupted)
     // 本轮进行中交差的成员：现在把那几行记进主对话（排在本轮回复之后）。
     if (!continued) commitMemberReports(sessionId)
     // 本轮最后一步之后才结束的后台子智能体：它们的通知还在队列里，现在为它们起一轮（插入消息已起了一轮的，
@@ -831,6 +935,21 @@ export async function runTurn(
       if (abortCauses.get(turnId) !== 'deleted') reportTaskAsk(session, endReason, replyText, replyError)
       else taskAsks.delete(sessionId)
     }
+    // 下一步建议：仅对桌面上正常结束、有可见回复的普通对话，在收尾后单独发一次轻量请求（不阻塞 done，
+    // 新回合开始 / 删除会话即取消，结果不进对话历史）。
+    if (
+      endReason === 'end_turn' &&
+      !fromRemote &&
+      !scheduled &&
+      !unattended &&
+      !isMember &&
+      !shuttingDown &&
+      !continued &&
+      // wakeForNotices / commitHandoffs 可能已接着起了下一轮（会话又忙起来）：那就不再为上一轮提建议。
+      !historyLocked(sessionId) &&
+      replyText.trim()
+    )
+      requestNextSuggestions({ sessionId, model: turnModel, messages: history })
   }
   const abortCause = abortCauses.get(turnId)
   abortCauses.delete(turnId)
@@ -1066,10 +1185,11 @@ async function startTurn(
 }
 
 // 中止某一轮的原因（键 = turnId）：随 runTurn 的结果交出（定时任务据此写运行历史的说明），交出即删。
-const abortCauses = new Map<string, 'deleted'>()
+// interrupt = 被「立即插入」的消息打断（见 insertMessage）：收尾时把插话接着发出，不留「已中止」提示。
+const abortCauses = new Map<string, 'deleted' | 'interrupt'>()
 
 // 中止某一轮：取消流并把该轮的待决问答/计划审阅一律按取消解开
-export function abortTurn(turnId: string, cause?: 'deleted'): void {
+export function abortTurn(turnId: string, cause?: 'deleted' | 'interrupt'): void {
   if (cause && activeTurns.has(turnId)) abortCauses.set(turnId, cause)
   activeTurns.get(turnId)?.abort()
   // 待决问答回灌「用户取消了本次询问」，计划审阅记取消，挂载请求按「未挂载」解开。

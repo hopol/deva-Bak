@@ -32,6 +32,39 @@ One conversation, a whole AI team
 
 ---
 
+## ❤️ Sponsors
+
+> [Want to appear here?](mailto:sqfcy@qq.com)
+
+<table>
+  <tr>
+    <td width="180" align="center" valign="middle">
+      <a href="https://a6api.ai/?auth=register&amp;aff=VErU" rel="sponsored nofollow" target="_blank">
+        <img src="sponsor/logos/a6api.png" width="150" alt="A6api" />
+      </a>
+    </td>
+    <td valign="middle">
+      <b>A6api</b> — AI token marketplace · the Pinduoduo of tokens<br />
+      🛒 One-stop price comparison across thousands of channels, GPT rates as low as 0.01x, smart routing that picks fast, affordable channels, one key for models across the web<br />
+      🛡 Verified authentic channels, tenfold compensation for fakes, strict checks against dilution, counterfeits and token padding<br />
+      🎁 10 million free tokens every day, plus another 10 million for each invited friend
+      <br /><a href="https://a6api.ai/?auth=register&amp;aff=VErU" rel="sponsored nofollow" target="_blank">Visit now</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="180" align="center" valign="middle">
+      <a href="https://cloud.tencent.com/act/cps/redirect?redirect=2446&amp;cps_key=5b2fd10525a4ad7dde1c98fbdf05a8db&amp;from=console" rel="sponsored nofollow" target="_blank">
+        <img src="sponsor/logos/tencent-cloud.svg" width="150" alt="Tencent Cloud" />
+      </a>
+    </td>
+    <td valign="middle">
+      <b>Tencent Cloud</b> — Tencent's cloud computing brand, offering cloud servers, cloud databases, object storage COS, CDN, SMS and more for application deployment, data storage, content delivery and messaging, for both individual developers and enterprises. Many cloud products are on sale now. <a href="https://cloud.tencent.com/act/cps/redirect?redirect=2446&amp;cps_key=5b2fd10525a4ad7dde1c98fbdf05a8db&amp;from=console" rel="sponsored nofollow" target="_blank">Learn more</a>
+    </td>
+  </tr>
+</table>
+
+---
+
 Deva is a desktop AI agent that runs on your machine, with the conversation as its single entry point. Give it a goal and a persona takes it from research through hands-on work to delivery; when the work calls for a division of labor, the lead persona adds members to the current conversation, runs them in parallel and delivers the combined result. Personas, scheduled tasks, skills, MCP servers and workspace mounts can all be requested in conversation and take effect once you confirm them. All data stays on your machine.
 
 <p align="center">
@@ -302,14 +335,19 @@ Servers are configured in `~/.deva/mcp.json` using the Claude Desktop `mcpServer
 
 ### Memory
 
-| Scope | Location | Capacity |
-| --- | --- | --- |
-| Global | `~/.deva/memory.json` | 4,000 characters total |
-| Project | `~/.deva/projects/<key>/memory.json` | 3,000 characters total |
+Memory has three layers, isolated by workspace and role, stored locally and never committed to the repository:
 
-Each entry is at most 300 characters. Preferences are written as statements of fact; corrections and lessons as "what to do + why". Project memory stays on your machine and never enters the repository.
+| Scope | Location | Entry limit | Index limit |
+| --- | --- | --- | --- |
+| Global | `~/.deva/memory.json` | 120 entries | 8,000 characters |
+| Role | `~/.deva/personas/memory/<persona id>.json` | 120 entries | 8,000 characters |
+| Project | `~/.deva/projects/<key>/memory.json` | 100 entries | 10,000 characters |
 
-When memory is full, the next write by the model first consolidates the existing entries with the conversation's model: entries on the same topic are merged, outdated or superseded ones are removed, and the total is brought down to about 70% of capacity before the new entry is written. The previous entries are backed up to `memory-backups/` next to the memory file (the last 5 are kept); if consolidation fails, memory is left unchanged and the write is rejected. Adding a memory by hand in the UI still reports that memory is full instead of consolidating.
+Each entry has a type (`user`, `feedback`, `project`, `reference`, `progress`), a one-line title (≤ 60 characters) and a multi-line body (≤ 6,000 characters). Only the title index is delivered with messages; the body is read on demand with `memory_read` — similar to Claude Code's `MEMORY.md` index plus separate memory files. Preferences are written as statements of fact; corrections and lessons as "what to do + why".
+
+**Progress is a single entry**: each layer keeps at most one `progress` entry; ongoing items, next steps, branches/PRs and dates all go into its body, and updates rewrite that entry instead of adding a new one per update.
+
+When memory is full, the next write by the model first consolidates the existing entries with the conversation's model: entries on the same topic are merged, progress entries are folded into the single `progress` entry, outdated or superseded ones are removed, and the total is brought down to about 70% of capacity before the new entry is written. The previous entries are backed up to `memory-backups/` next to the memory file (the last 5 are kept); if consolidation fails, memory is left unchanged and the write is rejected. Adding a memory by hand in the UI still reports that memory is full instead of consolidating.
 
 ## Security Model
 
